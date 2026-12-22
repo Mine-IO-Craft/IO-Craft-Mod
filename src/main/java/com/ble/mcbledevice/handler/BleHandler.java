@@ -1,6 +1,8 @@
 package com.ble.mcbledevice.handler;
 
+import com.ble.mcbledevice.entity.Protocol;
 import com.ble.mcbledevice.tools.PacketPacker;
+import com.ble.mcbledevice.tools.LatestTelemetry;
 import org.simplejavable.Adapter;
 import org.simplejavable.BluetoothUUID;
 import org.simplejavable.Characteristic;
@@ -10,6 +12,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -26,27 +31,44 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * 线程模型：SimpleBLE 的 Peripheral 对象不是线程安全的，因此所有 native 调用
  * （连接、断开、写入、状态查询）都只在单线程 executor 内执行；
- * 游戏/渲染线程调用 sendData / sendFrames / isConnected 只读写 volatile 状态，绝不触碰 native。
+ * 游戏/渲染线程调用 sendFrames / isConnected 只读写 volatile 状态，绝不触碰 native。
  *
- * 发送：方块数据走批次投递（sendFrames），周期玩家数据走单帧投递（sendData），
+ * 发送：硬件控制走批次投递，周期玩家/世界数据按快照合包，
  * 两者都在 executor 内按 min(244, MTU-3) 分块并保证不拆分数据段。
  *
- * 设备 UUID（用户约定）：
- *   SERVICE 0xFFF0
- *   WRITE   0xFFF1  主机 -> 硬件（write）
- *   NOTIFY  0xFFF2  硬件 -> 主机（notify）
+ * GATT：周期玩家/世界数据走 FFF0，方块和手持物品的硬件控制走 FFE0。
  */
 public class BleHandler {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BleHandler.class);
 
-    private static final String SERVICE_UUID  = "0000fff0-0000-1000-8000-00805f9b34fb";
-    private static final String WRITE_UUID    = "0000fff1-0000-1000-8000-00805f9b34fb";
-    private static final String NOTIFY_UUID   = "0000fff2-0000-1000-8000-00805f9b34fb";
+    private enum Channel {
+        TELEMETRY("fff0", "fff1", "fff2"),
+        CONTROL("ffe0", "ffe1", "ffe2");
 
-    private static final BluetoothUUID SERVICE = new BluetoothUUID(SERVICE_UUID);
-    private static final BluetoothUUID WRITE   = new BluetoothUUID(WRITE_UUID);
-    private static final BluetoothUUID NOTIFY  = new BluetoothUUID(NOTIFY_UUID);
+        final String serviceId;
+        final String writeId;
+        final String replyId;
+        final BluetoothUUID service;
+        final BluetoothUUID write;
+        final BluetoothUUID reply;
+        volatile Boolean writeCommand;
+        boolean subscribed;
+        volatile String lastReply = "";
+
+        Channel(String serviceId, String writeId, String replyId) {
+            this.serviceId = serviceId;
+            this.writeId = writeId;
+            this.replyId = replyId;
+            service = bluetoothUuid(serviceId);
+            write = bluetoothUuid(writeId);
+            reply = bluetoothUuid(replyId);
+        }
+    }
+
+    private static BluetoothUUID bluetoothUuid(String shortId) {
+        return new BluetoothUUID("0000" + shortId + "-0000-1000-8000-00805f9b34fb");
+    }
 
     private static final int SCAN_TIMEOUT_MS = 5000;
     private static final int CONNECT_TIMEOUT_MS = 15000;
@@ -74,12 +96,6 @@ public class BleHandler {
     private static final AtomicBoolean scanning = new AtomicBoolean(false);
     private static final List<Peripheral> scanResults = new CopyOnWriteArrayList<>();
     private static volatile String scanStatus = "";
-
-    // 连接后确定的写入方式：true=writeCommand（无应答），false=writeRequest（有应答）
-    private static volatile boolean useWriteCommand = false;
-
-    // 最近一次收到的数据（仅用于界面显示）
-    private static volatile String lastRxInfo = "";
 
     // 发送统计（按“协议帧”计数，便于与抓包对照；块数单独统计）
     private static final AtomicLong statFramesSent = new AtomicLong();
@@ -160,8 +176,19 @@ public class BleHandler {
         return scanStatus;
     }
 
-    public static String getLastRxInfo() {
-        return lastRxInfo;
+    public static String getTelemetryReply() {
+        if (!bleConnected) {
+            return "";
+        }
+        if (Channel.TELEMETRY.writeCommand == null) {
+            return "FFF1 不可写";
+        }
+        String reply = Channel.TELEMETRY.lastReply;
+        return reply.isEmpty() ? "FFF1 就绪，等待 FFF2 回执" : reply;
+    }
+
+    public static String getControlReply() {
+        return Channel.CONTROL.lastReply;
     }
 
     /** 当前设备显示名（缓存，不触发 native） */
@@ -271,19 +298,24 @@ public class BleHandler {
     }
 
     private static void doConnect(Peripheral target) {
-        Peripheral old = currentPeripheral.get();
+        TELEMETRY.reset(false);
+        Peripheral old = currentPeripheral.getAndSet(null);
         if (old != null) {
             try {
                 if (old.isConnected()) {
-                    try { old.unsubscribe(SERVICE, NOTIFY); } catch (Exception ignored) {}
+                    unsubscribeReplies(old);
                     old.disconnect();
                 }
             } catch (Exception ignored) {}
         }
-        currentPeripheral.set(null);
         bleConnected = false;
         currentDeviceLabel = "";
-        useWriteCommand = false;
+
+        for (Channel channel : Channel.values()) {
+            channel.writeCommand = null;
+            channel.subscribed = false;
+            channel.lastReply = "";
+        }
 
         try {
             scanStatus = "正在连接 " + target.getIdentifier() + " ...";
@@ -302,13 +334,16 @@ public class BleHandler {
             }
 
             currentPeripheral.set(target);
-            bleConnected = true;
             currentDeviceLabel = target.getIdentifier() + " [" + target.getAddress() + "]";
             target.setEventListener(new Peripheral.EventListener() {
                 @Override
                 public void onDisconnected() {
+                    if (currentPeripheral.get() != target) {
+                        return;
+                    }
                     bleEnabled.set(false);
                     bleConnected = false;
+                    TELEMETRY.reset(false);
                     currentDeviceLabel = "";
                     scanStatus = "设备已断开: " + target.getIdentifier();
                     LOGGER.info("[BLE] 设备已断开: {}", target.getIdentifier());
@@ -316,6 +351,12 @@ public class BleHandler {
             });
 
             configureServices(target);
+            bleConnected = target.isConnected();
+            if (!bleConnected) {
+                return;
+            }
+            bleEnabled.set(true);
+            TELEMETRY.reset(true);
             scanStatus = "已连接: " + target.getIdentifier() + " [" + target.getAddress() + "]";
             LOGGER.info("[BLE] 已连接: {} [{}] MTU={}（单次写入上限 {} 字节）",
                     target.getIdentifier(), target.getAddress(), target.getMtu(), blePayloadLimit(target));
@@ -328,63 +369,65 @@ public class BleHandler {
         }
     }
 
-    /**
-     * 连接后：发现服务/特征，确定 WRITE(FFF1) 写入方式，并订阅 NOTIFY(FFF2) 通知。
-     * 写入优先选 writeCommand（无应答写）：不会因等待 ATT 应答而长时间卡住 executor。
-     */
-    private static void configureServices(Peripheral p) {
-        boolean foundService = false;
-        boolean txReady = false;
-        boolean rxReady = false;
-        try {
-            List<Service> services = p.services();
-            for (Service s : services) {
-                if (!uuidEquals(s.uuid(), SERVICE_UUID)) {
-                    continue;
-                }
-                foundService = true;
-                for (Characteristic c : s.characteristics()) {
-                    String cuuid = c.uuid();
-                    if (uuidEquals(cuuid, WRITE_UUID)) {
-                        if (c.canWriteCommand()) {
-                            useWriteCommand = true;
-                            txReady = true;
-                        } else if (c.canWriteRequest()) {
-                            useWriteCommand = false;
-                            txReady = true;
-                        } else {
-                            // 属性探测不全时回退 writeCommand，避免 writeRequest 等应答卡住整条队列
-                            useWriteCommand = true;
-                            txReady = true;
-                            LOGGER.warn("[BLE] WRITE FFF1 属性未知，回退 writeCommand");
-                        }
-                    }
-                    if (uuidEquals(cuuid, NOTIFY_UUID)) {
-                        if (c.canNotify()) {
-                            p.notify(SERVICE, NOTIFY, BleHandler::onRxData);
-                            rxReady = true;
-                        } else if (c.canIndicate()) {
-                            p.indicate(SERVICE, NOTIFY, BleHandler::onRxData);
-                            rxReady = true;
-                        } else {
-                            LOGGER.warn("[BLE] NOTIFY FFF2 不支持通知/指示，无法接收数据");
-                        }
+    private static void configureServices(Peripheral peripheral) {
+        List<Service> services = peripheral.services();
+        for (Channel channel : Channel.values()) {
+            try {
+                for (Service service : services) {
+                    if (uuidEquals(service.uuid(), channel.serviceId)) {
+                        configureChannel(peripheral, channel, service);
+                        break;
                     }
                 }
+            } catch (Exception e) {
+                LOGGER.warn("[BLE] 服务 {} 配置失败", channel.serviceId, e);
             }
-        } catch (Exception e) {
-            LOGGER.error("[BLE] 服务/特征配置失败", e);
-            return;
+            if (channel.writeCommand == null) {
+                LOGGER.warn("[BLE] 写入特征 {} 未就绪", channel.writeId);
+            }
+            if (!channel.subscribed) {
+                LOGGER.warn("[BLE] 回传特征 {} 未就绪", channel.replyId);
+            }
         }
+    }
 
-        if (!foundService) {
-            LOGGER.warn("[BLE] 未找到服务 FFF0，设备可能不兼容（仍会尝试收发）");
+    private static void configureChannel(Peripheral peripheral, Channel channel, Service service) {
+        List<Characteristic> characteristics = service.characteristics();
+        for (Characteristic characteristic : characteristics) {
+            if (uuidEquals(characteristic.uuid(), channel.writeId)) {
+                if (characteristic.canWriteCommand()) {
+                    channel.writeCommand = true;
+                } else if (characteristic.canWriteRequest()) {
+                    channel.writeCommand = false;
+                }
+                break;
+            }
         }
-        if (!txReady) {
-            LOGGER.warn("[BLE] WRITE FFF1 未就绪，发送可能失败");
+        for (Characteristic characteristic : characteristics) {
+            if (!uuidEquals(characteristic.uuid(), channel.replyId)) {
+                continue;
+            }
+            if (characteristic.canNotify()) {
+                peripheral.notify(channel.service, channel.reply, data -> onReply(peripheral, channel, data));
+                channel.subscribed = true;
+            } else if (characteristic.canIndicate()) {
+                peripheral.indicate(channel.service, channel.reply, data -> onReply(peripheral, channel, data));
+                channel.subscribed = true;
+            }
+            break;
         }
-        if (!rxReady) {
-            LOGGER.warn("[BLE] NOTIFY FFF2 未就绪");
+    }
+
+    private static void unsubscribeReplies(Peripheral peripheral) {
+        for (Channel channel : Channel.values()) {
+            if (channel.subscribed) {
+                try {
+                    peripheral.unsubscribe(channel.service, channel.reply);
+                } catch (Exception e) {
+                    LOGGER.debug("[BLE] 取消订阅 {} 失败", channel.replyId, e);
+                }
+                channel.subscribed = false;
+            }
         }
     }
 
@@ -392,59 +435,101 @@ public class BleHandler {
      * 手动断开 BLE。
      */
     public static void disconnect() {
+        TELEMETRY.reset(false);
         bleEnabled.set(false);
-        Peripheral p = currentPeripheral.get();
-        if (p == null) {
-            scanStatus = "当前未连接设备";
-            return;
-        }
         executor.submit(() -> {
+            Peripheral p = currentPeripheral.getAndSet(null);
+            bleEnabled.set(false);
             bleConnected = false;
             currentDeviceLabel = "";
+            if (p == null) {
+                scanStatus = "当前未连接设备";
+                return;
+            }
             try {
                 if (p.isConnected()) {
-                    try { p.unsubscribe(SERVICE, NOTIFY); } catch (Exception ignored) {}
+                    unsubscribeReplies(p);
                     p.disconnect();
                 }
             } catch (Exception e) {
                 LOGGER.error("[BLE] 断开异常", e);
             }
-            currentPeripheral.set(null);
             scanStatus = "已断开";
             LOGGER.info("[BLE] 已手动断开");
         });
     }
 
-    /**
-     * 单帧投递（周期玩家数据路径）。
-     * 只负责入队：连接检查与 native 写入全部在 executor 线程内完成。
-     */
-    public static void sendData(byte[] packet) {
-        if (packet == null || packet.length == 0) {
-            return;
-        }
-        List<byte[]> frames = new ArrayList<>(1);
-        frames.add(packet);
-        deliver(frames);
-    }
+    public static final LatestTelemetry TELEMETRY = new LatestTelemetry(
+            "BLE", executor, () -> bleConnected && bleEnabled.get(),
+            frames -> deliverInternal(Channel.TELEMETRY, frames));
 
     /**
-     * 批量投递（方块数据批次路径）。
-     * 整批帧一次入队，由本通道按 min(244, MTU-3) 分块后顺序写出，不拆分数据段。
+     * 方块与手持物品都能编辑模块 ID。按固件接受的模块拆分批次，
+     * 避免一帧写错服务导致固件拒收同次写入的其他帧。
      */
     public static void sendFrames(List<byte[]> frames) {
-        if (frames == null || frames.isEmpty()) {
+        if (!bleEnabled.get()) {
+            statFramesDropped.addAndGet(frames.size());
             return;
         }
-        deliver(new ArrayList<>(frames));
+        List<byte[]> telemetry = new ArrayList<>();
+        List<byte[]> control = new ArrayList<>();
+        for (byte[] frame : frames) {
+            switch (frame[0] & 0xFF) {
+                case Protocol.MODULE_MCDATA -> telemetry.add(frame);
+                case 0x00, 0x01, 0x03, 0x04, 0x05, 0x06, 0x10 -> control.add(frame);
+                default -> {
+                    statFramesDropped.incrementAndGet();
+                    LOGGER.debug("[BLE] 固件未为模块 {} 分配 GATT 通道", frame[0] & 0xFF);
+                }
+            }
+        }
+        if (!telemetry.isEmpty()) {
+            deliver(Channel.TELEMETRY, telemetry);
+        }
+        if (!control.isEmpty()) {
+            deliver(Channel.CONTROL, control);
+        }
     }
 
-    /** 把一批完整帧交给 executor：检查连接 → 分块 → 顺序写入 */
-    private static void deliver(List<byte[]> frames) {
-        executor.submit(() -> deliverInternal(frames));
+    private record QueuedWrite(Peripheral target, Channel channel, PacketPacker.Chunk chunk) {}
+
+    // 仅 BLE 工作线程访问。控制块按入队顺序逐块发送，每块完成后让周期快照有机会执行。
+    private static final ArrayDeque<QueuedWrite> writes = new ArrayDeque<>();
+
+    private static void deliver(Channel channel, List<byte[]> frames) {
+        Peripheral target = currentPeripheral.get();
+        executor.execute(() -> {
+            if (target == null || target != currentPeripheral.get() || !bleConnected) {
+                statFramesDropped.addAndGet(frames.size());
+                return;
+            }
+            boolean idle = writes.isEmpty();
+            for (PacketPacker.Chunk chunk : PacketPacker.pack(frames, blePayloadLimit(target))) {
+                writes.addLast(new QueuedWrite(target, channel, chunk));
+            }
+            if (idle && !writes.isEmpty()) {
+                executor.execute(BleHandler::writeNext);
+            }
+        });
     }
 
-    private static void deliverInternal(List<byte[]> frames) {
+    private static void writeNext() {
+        QueuedWrite next = writes.removeFirst();
+        try {
+            if (next.target() == currentPeripheral.get() && bleConnected && bleEnabled.get()) {
+                writeChunk(next.target(), next.channel(), next.chunk());
+            } else {
+                statFramesDropped.addAndGet(next.chunk().frameCount);
+            }
+        } finally {
+            if (!writes.isEmpty()) {
+                executor.execute(BleHandler::writeNext);
+            }
+        }
+    }
+
+    private static void deliverInternal(Channel channel, List<byte[]> frames) {
         int frameCount = frames.size();
         if (frameCount == 0) {
             return;
@@ -461,42 +546,37 @@ public class BleHandler {
             return;
         }
 
-        int limit = blePayloadLimit(p);
-        List<PacketPacker.Chunk> chunks = PacketPacker.pack(frames, limit);
-        for (int i = 0; i < chunks.size(); i++) {
-            PacketPacker.Chunk chunk = chunks.get(i);
-            // 单个数据段本身就超过 BLE 单次写入上限：无法通过 BLE 投递
-            if (chunk.data.length > limit) {
-                statFramesFailed.addAndGet(chunk.frameCount);
-                LOGGER.error("[BLE] 单个数据段 {} 字节超过 BLE 写入上限 {}，该帧已丢弃",
-                        chunk.data.length, limit);
-                continue;
+        for (PacketPacker.Chunk chunk : PacketPacker.pack(frames, blePayloadLimit(p))) {
+            if (!writeChunk(p, channel, chunk)) {
+                break;
             }
-            try {
-                if (useWriteCommand) {
-                    p.writeCommand(SERVICE, WRITE, chunk.data);
-                } else {
-                    p.writeRequest(SERVICE, WRITE, chunk.data);
-                }
-                statChunksSent.incrementAndGet();
-                statFramesSent.addAndGet(chunk.frameCount);
-                LOGGER.debug("[BLE] 已发送 {} 帧 / {} 字节（帧 ok={} drop={} fail={} chunks={}）",
-                        chunk.frameCount, chunk.data.length,
-                        statFramesSent.get(), statFramesDropped.get(), statFramesFailed.get(),
-                        statChunksSent.get());
-            } catch (Exception e) {
-                // 本块失败：本块与后续所有块都算失败
-                int remaining = 0;
-                for (int j = i; j < chunks.size(); j++) {
-                    remaining += chunks.get(j).frameCount;
-                }
-                statFramesFailed.addAndGet(remaining);
-                bleConnected = false; // 写入失败说明链路很可能已断开，避免继续盲写
-                LOGGER.error("[BLE] 发送失败（本块 {} 帧 / {} 字节，本批剩余 {} 帧视为失败，帧 ok={} drop={} fail={}）",
-                        chunk.frameCount, chunk.data.length, remaining,
-                        statFramesSent.get(), statFramesDropped.get(), statFramesFailed.get(), e);
-                return;
+        }
+    }
+
+    private static boolean writeChunk(Peripheral p, Channel channel, PacketPacker.Chunk chunk) {
+        Boolean writeCommand = channel.writeCommand;
+        if (writeCommand == null || chunk.oversized) {
+            statFramesDropped.addAndGet(chunk.frameCount);
+            warnThrottled("[BLE] {} 不可写或单帧超限，丢弃 {} 帧", channel.writeId, chunk.frameCount);
+            return false;
+        }
+        try {
+            long start = System.nanoTime();
+            if (writeCommand) {
+                p.writeCommand(channel.service, channel.write, chunk.data);
+            } else {
+                p.writeRequest(channel.service, channel.write, chunk.data);
             }
+            statChunksSent.incrementAndGet();
+            statFramesSent.addAndGet(chunk.frameCount);
+            LOGGER.debug("[BLE] {} 写入 {} 帧 {} 字节，耗时={}ms，控制队列={}",
+                    channel.writeId, chunk.frameCount, chunk.data.length,
+                    (System.nanoTime() - start) / 1e6, writes.size());
+            return true;
+        } catch (Exception e) {
+            statFramesFailed.addAndGet(chunk.frameCount);
+            warnThrottled("[BLE] {} 写入失败: {}", channel.writeId, e.getMessage());
+            return false;
         }
     }
 
@@ -522,20 +602,17 @@ public class BleHandler {
         }
     }
 
-    /**
-     * NOTIFY 通知回调（硬件 -> 主机）。
-     * 目前仅记录日志与界面状态，后续可扩展为协议解析。
-     */
-    private static void onRxData(byte[] data) {
-        if (data == null) {
+    private static void onReply(Peripheral peripheral, Channel channel, byte[] data) {
+        if (currentPeripheral.get() != peripheral || data == null) {
             return;
         }
-        StringBuilder sb = new StringBuilder();
-        for (byte b : data) {
-            sb.append(String.format("%02X ", b));
+        if (data.length != 3) {
+            LOGGER.debug("[BLE] {} 收到 {} 字节回传，预期 3 字节", channel.replyId, data.length);
+            return;
         }
-        lastRxInfo = "RX(" + data.length + "B): " + sb.toString().trim();
-        LOGGER.debug("[BLE] {}", lastRxInfo);
+        channel.lastReply = String.format("%s %02X/%02X 已接收 %d 帧",
+                channel.replyId.toUpperCase(Locale.ROOT), data[0] & 0xFF, data[1] & 0xFF, data[2] & 0xFF);
+        LOGGER.debug("[BLE] {}", channel.lastReply);
     }
 
     /**
@@ -552,12 +629,9 @@ public class BleHandler {
 
     private static String normalizeUuid(String uuid) {
         String s = uuid.trim().toLowerCase(Locale.ROOT).replace("-", "");
-        if (s.length() == 32) {
-            // 标准蓝牙基础 UUID: 0000xxxx-0000-1000-8000-00805f9b34fb
-            String suffix = s.substring(4);
-            if (suffix.equals("00001000800000805f9b34fb")) {
-                return s.substring(0, 4);
-            }
+        if (s.length() == 32 && s.startsWith("0000")
+                && s.substring(8).equals("00001000800000805f9b34fb")) {
+            return s.substring(4, 8);
         }
         return s;
     }
@@ -574,10 +648,7 @@ public class BleHandler {
         if (p != null) {
             try {
                 if (p.isConnected()) {
-                    try {
-                        p.unsubscribe(SERVICE, NOTIFY);
-                    } catch (Exception ignored) {
-                    }
+                    unsubscribeReplies(p);
                     p.disconnect();
                     LOGGER.info("[BLE] 已断开连接");
                 }

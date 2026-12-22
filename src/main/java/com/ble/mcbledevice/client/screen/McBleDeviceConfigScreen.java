@@ -1,6 +1,5 @@
 package com.ble.mcbledevice.client.screen;
 
-import com.ble.mcbledevice.McBleDevice;
 import com.ble.mcbledevice.config.ConfigManager;
 import com.ble.mcbledevice.config.ModConfig;
 import com.ble.mcbledevice.handler.BleHandler;
@@ -139,8 +138,11 @@ public class McBleDeviceConfigScreen extends Screen {
         baudRateField.setText(String.valueOf(config.baudRate));
         register(baudRateField, FIELD_Y[3]);
 
+        String sendIntervalFieldText = sendIntervalField == null
+                ? Integer.toString(config.sendIntervalMs) : sendIntervalField.getText();
         sendIntervalField = new TextFieldWidget(textRenderer, panelX + 90, 0, 140, 20, Text.literal("发送间隔(ms)"));
-        sendIntervalField.setText(String.valueOf(config.sendIntervalMs));
+        sendIntervalField.setTextPredicate(value -> value.matches("[0-9]{0,10}"));
+        sendIntervalField.setText(sendIntervalFieldText);
         register(sendIntervalField, FIELD_Y[4]);
 
         // ---- 发送内容开关 ----
@@ -155,7 +157,9 @@ public class McBleDeviceConfigScreen extends Screen {
 
         // ---- TCP / 串口 操作按钮 ----
         register(ButtonWidget.builder(Text.literal("连接TCP"), b -> {
-                    applyFields();
+                    if (!applyFields()) {
+                        return;
+                    }
                     NetworkHandler.connect();
                     showMessage("正在连接 TCP...");
                 }).dimensions(panelX + 10, 0, 60, 18).build(), ACTION_Y);
@@ -164,7 +168,9 @@ public class McBleDeviceConfigScreen extends Screen {
                     showMessage("TCP 已断开");
                 }).dimensions(panelX + 74, 0, 60, 18).build(), ACTION_Y);
         register(ButtonWidget.builder(Text.literal("连接串口"), b -> {
-                    applyFields();
+                    if (!applyFields()) {
+                        return;
+                    }
                     SerialHandler.connect();
                     refreshAvailablePorts();
                     showMessage("正在连接串口...");
@@ -261,27 +267,50 @@ public class McBleDeviceConfigScreen extends Screen {
             showMessage("配置未加载");
             return false;
         }
+        int interval;
         try {
-            config.deviceIp = deviceIpField.getText().trim();
-            config.devicePort = Integer.parseInt(devicePortField.getText().trim());
-            config.serialPort = serialPortField.getText().trim();
-            config.baudRate = Integer.parseInt(baudRateField.getText().trim());
-            config.sendIntervalMs = Integer.parseInt(sendIntervalField.getText().trim());
-            if (config.sendIntervalMs < 100) {
-                config.sendIntervalMs = 100;
-            }
-            return true;
-        } catch (Exception e) {
-            McBleDevice.LOGGER.warn("配置输入有误: {}", e.getMessage());
-            showMessage("输入有误，请检查 IP/端口/波特率/间隔");
+            interval = Integer.parseInt(sendIntervalField.getText());
+        } catch (NumberFormatException e) {
+            showMessage("发送间隔请输入整数");
             return false;
         }
+        if (interval < ModConfig.MIN_SEND_INTERVAL_MS) {
+            showMessage("发送间隔不能小于 " + ModConfig.MIN_SEND_INTERVAL_MS + " ms");
+            return false;
+        }
+
+        int port;
+        int baudRate;
+        try {
+            port = Integer.parseInt(devicePortField.getText().trim());
+            baudRate = Integer.parseInt(baudRateField.getText().trim());
+        } catch (NumberFormatException e) {
+            showMessage("TCP 端口和波特率请输入整数");
+            return false;
+        }
+
+        config.deviceIp = deviceIpField.getText().trim();
+        config.devicePort = port;
+        config.serialPort = serialPortField.getText().trim();
+        config.baudRate = baudRate;
+        config.sendIntervalMs = interval;
+        return true;
     }
 
     private void save() {
         if (applyFields()) {
             ConfigManager.save();
-            showMessage("已保存配置");
+            showMessage("已保存，发送间隔 " + sendIntervalField.getText() + " ms");
+        }
+    }
+
+    @Override
+    public void close() {
+        if (sendIntervalField == null) {
+            super.close();
+        } else if (applyFields()) {
+            ConfigManager.save();
+            super.close();
         }
     }
 
@@ -349,6 +378,8 @@ public class McBleDeviceConfigScreen extends Screen {
         context.drawText(textRenderer, "连接操作", panelX + 10, top + 226, 0xFFD7A0, false);
         context.fill(panelX + 8, top + 264, panelX + PANEL_W - 8, top + 265, 0xFF555555);
         context.drawText(textRenderer, "BLE 设备", panelX + 10, top + 270, 0xFFD7A0, false);
+        context.drawText(textRenderer, BleHandler.getTelemetryReply(), panelX + 78, top + 270, 0xFFFFFF, false);
+        context.drawText(textRenderer, BleHandler.getControlReply(), panelX + 273, top + 270, 0xFFFFFF, false);
 
         // ---- 字段标签 ----
         context.drawText(textRenderer, "设备IP", panelX + 10, top + 19, 0xFFFFFF, false);
@@ -370,11 +401,6 @@ public class McBleDeviceConfigScreen extends Screen {
             context.drawText(textRenderer, line, panelX + 10, top + DEVICE_TOP + i * DEVICE_STEP, color, false);
         }
 
-        // ---- 提示消息 ----
-        if (!saveMessage.isEmpty()) {
-            context.drawText(textRenderer, saveMessage, panelX + 10, top + DEVICE_TOP + devices.size() * DEVICE_STEP + 2, 0xFFD7A0, false);
-        }
-
         // ---- 滚动条 ----
         int maxScroll = Math.max(0, contentH - viewportH);
         if (maxScroll > 0) {
@@ -388,6 +414,12 @@ public class McBleDeviceConfigScreen extends Screen {
         }
 
         super.render(context, mouseX, mouseY, delta);
+        if (!saveMessage.isEmpty()) {
+            int messageWidth = textRenderer.getWidth(saveMessage);
+            context.fill(width / 2 - messageWidth / 2 - 4, height - 15,
+                    width / 2 + messageWidth / 2 + 4, height - 2, 0xDD000000);
+            context.drawCenteredTextWithShadow(textRenderer, saveMessage, width / 2, height - 13, 0xFFD7A0);
+        }
     }
 
     @Override

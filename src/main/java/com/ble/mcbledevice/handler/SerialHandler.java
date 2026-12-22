@@ -1,6 +1,7 @@
 package com.ble.mcbledevice.handler;
 import com.fazecast.jSerialComm.SerialPort;
 import com.ble.mcbledevice.tools.PacketPacker;
+import com.ble.mcbledevice.tools.LatestTelemetry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
@@ -58,6 +59,7 @@ public class SerialHandler {
      * 手动断开串口
      */
     public static void disconnect() {
+        TELEMETRY.reset(false);
         serialEnabled = false;
         executor.submit(() -> {
             if (serialPort != null && serialPort.isOpen()) {
@@ -123,6 +125,7 @@ public class SerialHandler {
             serialPort.setParity(SerialPort.NO_PARITY);
 
             if (serialPort.openPort()) {
+                TELEMETRY.reset(true);
                 LOGGER.info("✅ 串口 {} 连接成功！", portName);
                 return true;
             } else {
@@ -192,30 +195,28 @@ public class SerialHandler {
         }
         List<byte[]> snapshot = new ArrayList<>(frames);
         executor.submit(() -> {
-            if (!ensureConnected()) {
-                if (lastSerialState) {
-                    LOGGER.warn("串口未连接，批次已丢弃");
-                    lastSerialState = false;
+            if (ensureConnected()) {
+                writeFrames(snapshot);
+            }
+        });
+    }
+
+    public static final LatestTelemetry TELEMETRY = new LatestTelemetry(
+            "SerialHandler", executor, SerialHandler::ensureConnected, SerialHandler::writeFrames);
+
+    private static void writeFrames(List<byte[]> snapshot) {
+        for (PacketPacker.Chunk chunk : PacketPacker.pack(snapshot, PacketPacker.DEFAULT_MAX_CHUNK)) {
+            try {
+                serialPort.writeBytes(chunk.data, chunk.data.length);
+            } catch (Exception e) {
+                LOGGER.error("发送数据块失败（{} 帧 / {} 字节）: {}",
+                        chunk.frameCount, chunk.data.length, e.getMessage());
+                if (serialPort != null && !serialPort.isOpen()) {
+                    serialPort = null;
                 }
                 return;
             }
-            if (!lastSerialState) {
-                LOGGER.info("串口连接已恢复");
-                lastSerialState = true;
-            }
-            for (PacketPacker.Chunk chunk : PacketPacker.pack(snapshot, PacketPacker.DEFAULT_MAX_CHUNK)) {
-                try {
-                    serialPort.writeBytes(chunk.data, chunk.data.length);
-                } catch (Exception e) {
-                    LOGGER.error("发送数据块失败（{} 帧 / {} 字节）: {}",
-                            chunk.frameCount, chunk.data.length, e.getMessage());
-                    if (serialPort != null && !serialPort.isOpen()) {
-                        serialPort = null;
-                    }
-                    return;
-                }
-            }
-        });
+        }
     }
 
     public static void shutdown() {

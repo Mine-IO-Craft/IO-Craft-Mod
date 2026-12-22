@@ -48,8 +48,8 @@ public class ModConfig implements ConfigData {
      * 数据发送
      *========================*/
 
-    @ConfigEntry.BoundedDiscrete(min = 500, max = 5000)
-    public int sendIntervalMs = 1000;
+    public static final int MIN_SEND_INTERVAL_MS = 100;
+    public volatile int sendIntervalMs = 1000;
 
     @ConfigEntry.Gui.CollapsibleObject
     public SendConfig send = new SendConfig();
@@ -62,27 +62,27 @@ public class ModConfig implements ConfigData {
     public static class SendConfig {
 
         @ConfigEntry.Gui.Tooltip
-        public boolean health = false;
+        public volatile boolean health = true;
 
         @ConfigEntry.Gui.Tooltip
-        public boolean food = false;
+        public volatile boolean food = true;
 
         @ConfigEntry.Gui.Tooltip
-        public boolean saturation = false;
+        public volatile boolean saturation = false;
 
         @ConfigEntry.Gui.Tooltip
-        public boolean position = false;
+        public volatile boolean position = false;
 
         @ConfigEntry.Gui.Tooltip
-        public boolean level = false;
+        public volatile boolean level = false;
 
         @ConfigEntry.Gui.Tooltip
-        public boolean difficulty = false;
+        public volatile boolean difficulty = false;
 
         @ConfigEntry.Gui.Tooltip
-        public boolean time = false;
+        public volatile boolean time = false;
 
         @ConfigEntry.Gui.Tooltip
-        public boolean speed = false;
+        public volatile boolean speed = false;
     }
 }

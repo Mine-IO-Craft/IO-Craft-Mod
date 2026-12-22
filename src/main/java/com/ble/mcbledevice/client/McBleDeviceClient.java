@@ -1,6 +1,8 @@
 package com.ble.mcbledevice.client;
 
 import com.ble.mcbledevice.blocks.ModBlockEntities;
+import com.ble.mcbledevice.config.ConfigManager;
+import com.ble.mcbledevice.data.PlayerData;
 import com.ble.mcbledevice.client.render.McSenderBlockEntityRenderer;
 import com.ble.mcbledevice.client.screen.McBleDeviceConfigScreen;
 import com.ble.mcbledevice.menu.ModScreenHandlers;
@@ -11,7 +13,8 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.BlockEntityRendererRegistry;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
-import net.minecraft.client.MinecraftClient;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import java.util.List;
 import net.minecraft.client.gui.screen.ingame.HandledScreens;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
@@ -48,9 +51,15 @@ public class McBleDeviceClient implements ClientModInitializer {
         );
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if (openConfigKey.wasPressed()) {
-                MinecraftClient.getInstance().setScreen(new McBleDeviceConfigScreen());
+            while (openConfigKey.wasPressed()) {
+                if (client.currentScreen == null) {
+                    client.setScreen(new McBleDeviceConfigScreen());
+                }
+            }
+            if (client.world != null && client.player != null) {
+                PlayerData.captureAndSend(client.world, List.of(client.player), ConfigManager.getConfig());
             }
         });
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> PlayerData.resetSampling());
     }
 }

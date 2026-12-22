@@ -107,8 +107,8 @@ public class PacketBuilderTool {
     //玩家速度
     public static byte[] buildSpeedPacket(float speed) {
         ByteBuffer data = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
-        int a =floatToInt(speed);
-        data.putInt(a);
+        // 固件读取首字节，保留原有四字节小端格式并防止高速时回绕。
+        data.putInt(Math.clamp(Math.round(speed), 0, 255));
         return buildPacket(MODULE_MCDATA, CMD_SPEED, data.array());
     }
 

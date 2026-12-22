@@ -15,10 +15,6 @@ repositories {
 	mavenCentral()
 
 	maven {
-		name = "ModMenu"
-		url = "https://maven.terraformersmc.com/releases/"
-	}
-	maven {
 		name = "Cloth Config"
 		url = "https://maven.shedaniel.me/"
 	}
@@ -45,9 +41,6 @@ dependencies {
 	modImplementation("me.shedaniel.cloth:cloth-config-fabric:15.0.140") {
 		exclude(group: "net.fabricmc.fabric-api")
 	}
-
-	// Mod Menu（仅开发期依赖，发布后为可选）
-	modApi("com.terraformersmc:modmenu:11.0.3")
 
 }
 

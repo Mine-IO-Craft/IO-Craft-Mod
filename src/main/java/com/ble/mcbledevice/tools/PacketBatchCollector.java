@@ -64,6 +64,13 @@ public final class PacketBatchCollector {
         BleHandler.sendFrames(frames);
     }
 
+    public static void discardPending() {
+        synchronized (LOCK) {
+            PENDING.clear();
+            pendingBytes = 0;
+        }
+    }
+
     /** 当前待发送帧数（供界面显示） */
     public static int getPendingFrames() {
         synchronized (LOCK) {

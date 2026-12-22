@@ -1,7 +1,12 @@
 package com.ble.mcbledevice.data;
 
 import com.ble.mcbledevice.tools.PacketBuilderTool;
-import net.minecraft.server.network.ServerPlayerEntity;
+import com.ble.mcbledevice.handler.BleHandler;
+import com.ble.mcbledevice.handler.SerialHandler;
+import com.ble.mcbledevice.tools.NetworkHandler;
+import com.ble.mcbledevice.tools.LatestTelemetry;
+import com.ble.mcbledevice.McBleDevice;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.util.math.BlockPos;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,7 +28,7 @@ public class PlayerData {
     public int difficulty;           // 游戏难度（可选）
 
     //构造的时候传入一个player，然后自动获取游戏中player中的数据放入到类中
-    public PlayerData(ServerPlayerEntity player) {
+    public PlayerData(PlayerEntity player) {
         this.playerName = player.getName().getString();
         this.health = player.getHealth();
         this.maxHealth = player.getMaxHealth();
@@ -35,7 +40,8 @@ public class PlayerData {
         this.y = pos.getY();
         this.z = pos.getZ();
         this.dimension = player.getWorld().getRegistryKey().getValue().toString();
-        this.speed = player.getMovementSpeed();
+        // 原生水平速度单位为格/tick，按标准 20 TPS 换算为格/秒。
+        this.speed = (float) (player.getVelocity().horizontalLength() * 20.0);
         this.time = player.getWorld().getTimeOfDay();
         this.difficulty = player.getWorld().getDifficulty().getId(); // 0:和平,1:简单,2:普通,3:困难
     }
@@ -81,37 +87,49 @@ public class PlayerData {
         return packets;
     }
 
-    @Override
-    public boolean equals(Object obj) {
-        if (this == obj) return true;
-        if (!(obj instanceof PlayerData other)) return false;
-        return Float.compare(other.health, health) == 0 &&
-                Float.compare(other.maxHealth, maxHealth) == 0 &&
-                foodLevel == other.foodLevel &&
-                saturation == other.saturation &&
-                experienceLevel == other.experienceLevel &&
-                x == other.x && y == other.y && z == other.z &&
-                dimension.equals(other.dimension) &&
-                Float.compare(other.speed, speed) == 0 &&
-                time == other.time &&
-                difficulty == other.difficulty;
+    private static final List<LatestTelemetry> OUTPUTS = List.of(
+            SerialHandler.TELEMETRY, NetworkHandler.TELEMETRY, BleHandler.TELEMETRY);
+    private static Object activeWorld;
+    private static long lastSample;
+    private static int interval;
+
+    // 客户端和独立服务器各自只有一个采样入口。世界切换时清空待发槽，保留物理连接。
+    public static void resetSampling() {
+        activeWorld = null;
+        lastSample = 0;
+        OUTPUTS.forEach(output -> output.reset(false));
     }
 
-    @Override
-    public int hashCode() {
-        int result = playerName.hashCode();
-        result = 31 * result + Float.floatToIntBits(health);
-        result = 31 * result + Float.floatToIntBits(maxHealth);
-        result = 31 * result + foodLevel;
-        result = 31 * result + saturation;
-        result = 31 * result + experienceLevel;
-        result = 31 * result + x;
-        result = 31 * result + y;
-        result = 31 * result + z;
-        result = 31 * result + dimension.hashCode();
-        result = 31 * result + Float.floatToIntBits(speed);
-        result = 31 * result + (int)(time ^ (time >>> 32));
-        result = 31 * result + difficulty;
-        return result;
+    public static void captureAndSend(Object world, List<? extends PlayerEntity> players, ModConfig config) {
+        int currentInterval = Math.max(ModConfig.MIN_SEND_INTERVAL_MS, config.sendIntervalMs);
+        long now = System.nanoTime();
+        if (activeWorld != world || interval != currentInterval) {
+            resetSampling();
+            activeWorld = world;
+            interval = currentInterval;
+        }
+        boolean due = lastSample == 0 || now - lastSample >= interval * 1_000_000L;
+        if (!due && OUTPUTS.stream().noneMatch(LatestTelemetry::needsRefresh)) {
+            return;
+        }
+
+        // 一个周期共享一份只读帧列表，各通信线程按自己的写入上限合包。
+        List<byte[]> frames = new ArrayList<>();
+        for (PlayerEntity player : players) {
+            frames.addAll(new PlayerData(player).buildAllPackets(config));
+        }
+        List<byte[]> snapshot = List.copyOf(frames);
+        for (LatestTelemetry output : OUTPUTS) {
+            if (snapshot.isEmpty()) {
+                output.reset(false);
+            } else if (due || output.needsRefresh()) {
+                output.offer(snapshot, now);
+            }
+        }
+        if (due) {
+            McBleDevice.LOGGER.debug("采样间隔={}ms 帧={}", lastSample == 0 ? 0 : (now - lastSample) / 1e6, frames.size());
+            // 以本次实际采样为起点，卡顿后不追赶旧周期。
+            lastSample = now;
+        }
     }
 }

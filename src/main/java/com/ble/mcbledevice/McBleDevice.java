@@ -24,7 +24,6 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
-import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.item.ItemStack;
 import net.minecraft.server.network.ServerPlayerEntity;
@@ -34,7 +33,6 @@ import net.minecraft.util.math.BlockPos;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.*;
 
 /**
  * 我的世界模组类
@@ -42,14 +40,7 @@ import java.util.*;
  */
 public class McBleDevice implements ModInitializer {
 
-	private static long lastSendTime = 0;
-
-	//private static final long SEND_INTERVAL_MS = 100; // 10次/秒
-	//private static long lastSendTime = 0;
-
 	public static final String MOD_ID = "mcbledevice";
-
-	private static final Map<UUID, PlayerData> lastDataMap = new HashMap<>();
 
 	// This logger is used to write text to the console and the log file.
 	// It is considered best practice to use your mod id as the logger's name.
@@ -172,70 +163,33 @@ public class McBleDevice implements ModInitializer {
 		// 连接测试
 		//NetworkHandler.connect();
 
-		// 4. 注册服务端 Tick 事件，采集并发送玩家数据
 		ServerTickEvents.END_SERVER_TICK.register(server -> {
-			long now = System.currentTimeMillis();
 			ModConfig config = ConfigManager.getConfig();
-			//>>>>>>>>>>>>>>用于UDP TCP连接->>>>>>>>>>>>>>
-
-			if(config != null && config.requestConnect)
-			{
-				LOGGER.info("收到连接请求");
+			if (config.requestConnect) {
 				NetworkHandler.connect();
 				config.requestConnect = false;
 				ConfigManager.save();
 			}
-			//^^^^^^^^^^^^^^^用于UDP TCP连接^^^^^^^^^^^^^^^^^
-			//>>>>>>>>>>>>>>用于周期发送数据->>>>>>>>>>>>>>
-			if(config == null)
-			{
-				return;
+			// 集成服务器由主机客户端采样，避免重复发送和访客覆盖主机数据。
+			if (server.isDedicated()) {
+				PlayerData.captureAndSend(server, server.getPlayerManager().getPlayerList(), config);
 			}
-
-			if (now - lastSendTime < config.sendIntervalMs)
-			{
-				return;
-			}
-
-			for (ServerPlayerEntity player : server.getPlayerManager().getPlayerList()) {
-				UUID uuid = player.getUuid();
-				PlayerData current = new PlayerData(player);
-				PlayerData previous = lastDataMap.get(uuid);
-
-				if (previous == null || !current.equals(previous)) {
-					List<byte[]> packets = current.buildAllPackets(config);
-					for (byte[] packet : packets) {
-						// 调试用，生产环境建议改为 debug
-						LOGGER.debug("发送数据包: {}", Arrays.toString(packet));
-						//通过串口发送
-						SerialHandler.sendData(packet);
-						//通过网络发送
-						NetworkHandler.sendData(packet);
-						//通过BLE发送
-						BleHandler.sendData(packet);
-					}
-					lastDataMap.put(uuid, current);
-				}
-			}
-			//^^^^^^^^^^^^^^^用于周期发送数据^^^^^^^^^^^^^^^^^
-			lastSendTime = now; // 更新发送时间戳
+			PacketBatchCollector.flush();
 		});
 
-
-		// 玩家断开时清理其缓存数据，避免 lastDataMap 只增不减
-		// 每个服务端 tick 结束冲刷方块数据批次（周期玩家数据不走批次）
-		ServerTickEvents.END_SERVER_TICK.register(server -> PacketBatchCollector.flush());
-
-		ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
-			lastDataMap.remove(handler.player.getUuid());
+		ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+			PacketBatchCollector.discardPending();
+			if (server.isDedicated()) {
+				PlayerData.resetSampling();
+			}
 		});
 
-		// 服务器停止时优雅释放串口 / TCP / BLE 资源
-		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+		// 单人存档可以反复启停，硬件连接和线程池跟随整个 Java 进程。
+		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
 			SerialHandler.shutdown();
 			NetworkHandler.shutdown();
 			BleHandler.shutdown();
-		});
+		}, "iocraft-transport-shutdown"));
 
 		LOGGER.info("IO-Craft 模组加载完成！");
 	}

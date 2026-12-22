@@ -208,12 +208,13 @@ public class NetworkHandler {
     }
 
     private static void doConnect(String ip, int port) {
-        disconnect();
+        closeSocket();
         try {
             Socket socket = new Socket();
             socket.connect(new InetSocketAddress(ip, port), 3000);
             socket.setSoTimeout(5000); // 读取超时（用于心跳或接收）
             tcpSocket = socket;
+            TELEMETRY.reset(true);
             deviceIp = ip;
             devicePort = port;
             lastConnectionState = true;
@@ -293,6 +294,7 @@ public class NetworkHandler {
             socket.connect(new InetSocketAddress(deviceIp, devicePort), 3000);
             socket.setSoTimeout(5000);
             tcpSocket = socket;
+            TELEMETRY.reset(true);
             LOGGER.info("重连成功");
             return true;
         } catch (Exception e) {
@@ -305,6 +307,16 @@ public class NetworkHandler {
      * 断开连接（关闭套接字，动作本身很快，可在任意线程调用）。
      */
     public static void disconnect() {
+        TELEMETRY.reset(false);
+        executor.execute(() -> {
+            deviceIp = null;
+            devicePort = 0;
+            closeSocket();
+            TELEMETRY.reset(false);
+        });
+    }
+
+    private static void closeSocket() {
         Socket socket = tcpSocket;
         tcpSocket = null;
         if (socket != null) {
@@ -342,40 +354,38 @@ public class NetworkHandler {
         }
         List<byte[]> snapshot = new ArrayList<>(frames);
         executor.submit(() -> {
-            if (!ensureConnected()) {
-                if (lastConnectionState) {
-                    LOGGER.warn("网络未连接，批次已丢弃");
-                    lastConnectionState = false;
-                }
-                return;
-            }
-            if (!lastConnectionState) {
-                LOGGER.info("网络连接已恢复");
-                lastConnectionState = true;
-            }
-            for (PacketPacker.Chunk chunk : PacketPacker.pack(snapshot, PacketPacker.DEFAULT_MAX_CHUNK)) {
-                try {
-                    OutputStream os = tcpSocket.getOutputStream();
-                    os.write(chunk.data);
-                    os.flush();
-                } catch (IOException e) {
-                    LOGGER.error("发送数据块失败（{} 帧 / {} 字节）", chunk.frameCount, chunk.data.length, e);
-                    try {
-                        if (tcpSocket != null) {
-                            tcpSocket.close();
-                        }
-                    } catch (IOException ignored) {
-                    }
-                    tcpSocket = null;
-                    lastConnectionState = false;
-                    return;
-                }
+            if (ensureConnected()) {
+                writeFrames(snapshot);
             }
         });
     }
 
+    public static final LatestTelemetry TELEMETRY = new LatestTelemetry(
+            "NetworkHandler", executor, NetworkHandler::ensureConnected, NetworkHandler::writeFrames);
+
+    private static void writeFrames(List<byte[]> snapshot) {
+        for (PacketPacker.Chunk chunk : PacketPacker.pack(snapshot, PacketPacker.DEFAULT_MAX_CHUNK)) {
+            try {
+                OutputStream os = tcpSocket.getOutputStream();
+                os.write(chunk.data);
+                os.flush();
+            } catch (IOException e) {
+                LOGGER.error("发送数据块失败（{} 帧 / {} 字节）", chunk.frameCount, chunk.data.length, e);
+                try {
+                    if (tcpSocket != null) {
+                        tcpSocket.close();
+                    }
+                } catch (IOException ignored) {
+                }
+                tcpSocket = null;
+                lastConnectionState = false;
+                return;
+            }
+        }
+    }
+
     public static void shutdown() {
-        disconnect();
+        closeSocket();
         executor.shutdownNow();
     }
 }

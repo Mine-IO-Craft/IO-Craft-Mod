@@ -21,9 +21,6 @@
 		],
 		"client": [
 			"com.ble.mcbledevice.client.McBleDeviceClient"
-		],
-		"modmenu": [
-			"com.ble.mcbledevice.menu.ModMenuIntegration"
 		]
 	},
 	"depends": {
@@ -32,8 +29,5 @@
 		"java": ">=21",
 		"fabric-api": "*",
 		"cloth-config": ">=15.0.140"
-	},
-	"suggests": {
-		"modmenu": "*"
 	}
 }
